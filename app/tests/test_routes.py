@@ -15,6 +15,10 @@ async def test_retired_monitor_hidden_but_history_retained(
     from database import get_db
 
     test_service.enabled = False
+    test_health_check.status = "down"
+    test_health_check.response_time = None
+    test_health_check.status_code = None
+    test_health_check.error_message = "Connection error: private-host:8443 token=secret"
     await test_db.commit()
     test_app = FastAPI()
     test_app.include_router(router, prefix="/api")
@@ -31,7 +35,10 @@ async def test_retired_monitor_hidden_but_history_retained(
         overview = await client.get("/api/overview")
         assert [s["id"] for s in overview.json()["services"]] == [test_service_down.id]
         history = await client.get(f"/api/services/{test_service.id}/history")
-        assert [c["id"] for c in history.json()] == [test_health_check.id]
+        history_data = history.json()
+        assert [c["id"] for c in history_data] == [test_health_check.id]
+        assert history_data[0]["status"] == test_health_check.status
+        assert "error_message" not in history_data[0]
         stats = await client.get(f"/api/services/{test_service.id}/stats")
         assert stats.json()["total_checks"] == 1
     assert await test_db.get(Incident, test_incident.id) is not None
@@ -101,12 +108,14 @@ async def test_get_services_endpoint(test_db, test_service, test_health_check):
 @pytest.mark.asyncio
 async def test_get_service_history(test_db, test_service):
     for i in range(5):
+        is_failure = i == 0
         check = HealthCheck(
             service_id=test_service.id,
             timestamp=datetime.now(timezone.utc) - timedelta(hours=i),
-            status="up",
-            response_time=100.0,
-            status_code=200
+            status="down" if is_failure else "up",
+            response_time=None if is_failure else 100.0,
+            status_code=None if is_failure else 200,
+            error_message="Connection error: 10.0.0.5 token=secret" if is_failure else None
         )
         test_db.add(check)
     await test_db.commit()
@@ -131,6 +140,10 @@ async def test_get_service_history(test_db, test_service):
 
         data = response.json()
         assert len(data) == 5
+        assert [check["status"] for check in data] == ["down", "up", "up", "up", "up"]
+        assert data[0]["status_code"] is None
+        assert data[1]["status_code"] == 200
+        assert all("error_message" not in check for check in data)
 
 @pytest.mark.asyncio
 async def test_get_service_stats(test_db, test_service):
