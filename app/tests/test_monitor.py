@@ -74,12 +74,16 @@ async def test_check_http_service_connection_error():
 async def test_check_http_service_redirect():
     mock_response = MagicMock()
     mock_response.status_code = 301
+    mock_response.headers = {"location": "http://127.0.0.1/admin"}
 
     with patch('httpx.AsyncClient') as mock_client:
-        mock_client.return_value.__aenter__.return_value.get = AsyncMock(return_value=mock_response)
+        mock_get = AsyncMock(return_value=mock_response)
+        mock_client.return_value.__aenter__.return_value.get = mock_get
 
         status, response_time, status_code, error = await check_http_service("https://example.com")
 
+        mock_client.assert_called_once_with(follow_redirects=False)
+        mock_get.assert_awaited_once_with("https://example.com", timeout=10)
         assert status == "up"
         assert status_code == 301
 

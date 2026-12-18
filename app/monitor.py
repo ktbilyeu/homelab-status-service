@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 async def check_http_service(url: str, timeout: int = 10) -> tuple[str, float, int, str]:
     try:
         start_time = time.time()
-        async with httpx.AsyncClient(follow_redirects=True) as client:
+        async with httpx.AsyncClient(follow_redirects=False) as client:
             response = await client.get(url, timeout=timeout)
             response_time = (time.time() - start_time) * 1000
 
