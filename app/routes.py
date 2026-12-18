@@ -34,7 +34,6 @@ class HealthCheckResponse(BaseModel):
     status: str
     response_time: Optional[float]
     status_code: Optional[int]
-    error_message: Optional[str]
 
     class Config:
         from_attributes = True
