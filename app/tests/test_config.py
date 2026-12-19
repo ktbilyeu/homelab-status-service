@@ -36,6 +36,12 @@ def test_timeout_positive():
     settings = Settings()
     assert settings.TIMEOUT > 0
 
+
+@pytest.mark.parametrize("path", ["relative", "//other.example", "/app?query", "/app#part"])
+def test_check_paths_require_a_simple_absolute_path(path):
+    with pytest.raises(ValidationError, match="absolute path"):
+        Settings(_env_file=None, CHECK_PATHS={"https://example.com": path})
+
 def test_private_service_and_cors_environment(monkeypatch):
     services = [{
         "name": "Legacy service",

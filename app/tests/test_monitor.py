@@ -1,3 +1,4 @@
+import asyncio
 import pytest
 from unittest.mock import AsyncMock, patch, MagicMock
 from datetime import datetime, timedelta, timezone
@@ -12,29 +13,41 @@ from monitor import (
 )
 from database import Service, HealthCheck, Incident
 
+
+def streaming_response(status_code):
+    response = MagicMock()
+    response.status_code = status_code
+    response.next_request = None
+    response.aread = AsyncMock()
+    response.aclose = AsyncMock()
+    return response
+
 @pytest.mark.asyncio
 async def test_check_http_service_success():
-    mock_response = MagicMock()
-    mock_response.status_code = 200
+    mock_response = streaming_response(200)
 
-    with patch('httpx.AsyncClient') as mock_client:
-        mock_client.return_value.__aenter__.return_value.get = AsyncMock(return_value=mock_response)
-
+    with patch("httpx.AsyncClient.send", return_value=mock_response) as send:
         status, response_time, status_code, error = await check_http_service("https://example.com")
 
         assert status == "up"
         assert response_time > 0
         assert status_code == 200
         assert error is None
+        send.assert_awaited_once()
+        request = send.await_args.args[0]
+        assert request.method == "GET"
+        assert request.url == httpx.URL("https://example.com")
+        assert request.extensions["timeout"]["read"] == 10
+        send.assert_awaited_once_with(request, stream=True, follow_redirects=False)
+        mock_response.aread.assert_not_awaited()
+        mock_response.aclose.assert_awaited_once()
+
 
 @pytest.mark.asyncio
 async def test_check_http_service_404():
-    mock_response = MagicMock()
-    mock_response.status_code = 404
+    mock_response = streaming_response(404)
 
-    with patch('httpx.AsyncClient') as mock_client:
-        mock_client.return_value.__aenter__.return_value.get = AsyncMock(return_value=mock_response)
-
+    with patch("httpx.AsyncClient.send", return_value=mock_response):
         status, response_time, status_code, error = await check_http_service("https://example.com")
 
         assert status == "down"
@@ -44,11 +57,7 @@ async def test_check_http_service_404():
 
 @pytest.mark.asyncio
 async def test_check_http_service_timeout():
-    with patch('httpx.AsyncClient') as mock_client:
-        mock_client.return_value.__aenter__.return_value.get = AsyncMock(
-            side_effect=httpx.TimeoutException("Timeout")
-        )
-
+    with patch("httpx.AsyncClient.send", side_effect=httpx.TimeoutException("Timeout")):
         status, response_time, status_code, error = await check_http_service("https://example.com")
 
         assert status == "down"
@@ -57,12 +66,24 @@ async def test_check_http_service_timeout():
         assert error == "Connection timeout"
 
 @pytest.mark.asyncio
-async def test_check_http_service_connection_error():
-    with patch('httpx.AsyncClient') as mock_client:
-        mock_client.return_value.__aenter__.return_value.get = AsyncMock(
-            side_effect=httpx.ConnectError("Connection failed")
+async def test_check_http_service_has_absolute_deadline():
+    async def never_returns(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    with patch("httpx.AsyncClient.send", side_effect=never_returns):
+        status, response_time, status_code, error = await check_http_service(
+            "https://example.com",
+            timeout=0.25,
         )
 
+        assert status == "down"
+        assert response_time is None
+        assert status_code is None
+        assert error == "Connection timeout"
+
+@pytest.mark.asyncio
+async def test_check_http_service_connection_error():
+    with patch("httpx.AsyncClient.send", side_effect=httpx.ConnectError("Connection failed")):
         status, response_time, status_code, error = await check_http_service("https://example.com")
 
         assert status == "down"
@@ -72,35 +93,48 @@ async def test_check_http_service_connection_error():
 
 @pytest.mark.asyncio
 async def test_check_http_service_redirect():
-    mock_response = MagicMock()
-    mock_response.status_code = 301
-    mock_response.headers = {"location": "http://127.0.0.1/admin"}
+    redirect_response = streaming_response(301)
+    redirect_response.next_request = httpx.Request("GET", "https://redirect.example/")
 
-    with patch('httpx.AsyncClient') as mock_client:
-        mock_get = AsyncMock(return_value=mock_response)
-        mock_client.return_value.__aenter__.return_value.get = mock_get
-
+    with patch("httpx.AsyncClient.send", return_value=redirect_response) as send:
         status, response_time, status_code, error = await check_http_service("https://example.com")
 
-        mock_client.assert_called_once_with(follow_redirects=False)
-        mock_get.assert_awaited_once_with("https://example.com", timeout=10)
         assert status == "up"
         assert status_code == 301
+        assert error is None
+        send.assert_awaited_once()
+        request = send.await_args.args[0]
+        assert request.url == httpx.URL("https://example.com")
+        send.assert_awaited_once_with(request, stream=True, follow_redirects=False)
+        redirect_response.aread.assert_not_awaited()
+        redirect_response.aclose.assert_awaited_once()
+
 
 @pytest.mark.asyncio
 async def test_perform_health_check(test_service):
-    mock_response = MagicMock()
-    mock_response.status_code = 200
+    mock_response = streaming_response(200)
 
-    with patch('httpx.AsyncClient') as mock_client:
-        mock_client.return_value.__aenter__.return_value.get = AsyncMock(return_value=mock_response)
-
+    with patch("httpx.AsyncClient.send", return_value=mock_response):
         check = await perform_health_check(test_service)
 
         assert check.service_id == test_service.id
         assert check.status == "up"
         assert check.response_time > 0
         assert check.status_code == 200
+
+@pytest.mark.asyncio
+async def test_direct_check_keeps_service_identity(test_service, test_health_check, monkeypatch):
+    from config import settings
+
+    original = test_service.url
+    monkeypatch.setattr(settings, "CHECK_PATHS", {original: "/app/"})
+    with patch("httpx.AsyncClient.send", return_value=streaming_response(200)) as send:
+        check = await perform_health_check(test_service)
+    send.assert_awaited_once()
+    assert send.await_args.args[0].url == httpx.URL("https://example.com/app/")
+    assert test_service.url == original
+    assert check.service_id == test_health_check.service_id
+
 
 @pytest.mark.asyncio
 async def test_handle_incident_create_new(test_db, test_service):
@@ -152,11 +186,9 @@ async def test_handle_incident_already_down(test_db, test_service, test_incident
 
 @pytest.mark.asyncio
 async def test_run_health_checks_integration(test_db, test_service):
-    mock_response = MagicMock()
-    mock_response.status_code = 200
+    mock_response = streaming_response(200)
 
-    with patch('httpx.AsyncClient') as mock_client:
-        mock_client.return_value.__aenter__.return_value.get = AsyncMock(return_value=mock_response)
+    with patch("httpx.AsyncClient.send", return_value=mock_response):
         with patch('monitor.AsyncSessionLocal') as mock_session:
             mock_session.return_value.__aenter__.return_value = test_db
 
@@ -169,6 +201,34 @@ async def test_run_health_checks_integration(test_db, test_service):
             checks = result.scalars().all()
 
             assert len(checks) > 0
+
+@pytest.mark.asyncio
+async def test_run_health_checks_starts_services_concurrently():
+    services = [MagicMock(id=1), MagicMock(id=2)]
+    query_result = MagicMock()
+    query_result.scalars.return_value.all.return_value = services
+    db = MagicMock()
+    db.execute = AsyncMock(return_value=query_result)
+    db.commit = AsyncMock()
+    db.rollback = AsyncMock()
+    started = []
+    all_started = asyncio.Event()
+
+    async def controlled_check(service):
+        started.append(service.id)
+        if len(started) == len(services):
+            all_started.set()
+        await all_started.wait()
+        return MagicMock(status="up", response_time=1.0)
+
+    with patch('monitor.AsyncSessionLocal') as mock_session:
+        mock_session.return_value.__aenter__.return_value = db
+        with patch('monitor.perform_health_check', side_effect=controlled_check):
+            with patch('monitor.handle_incident', new_callable=AsyncMock):
+                await asyncio.wait_for(run_health_checks(), timeout=1)
+
+    assert sorted(started) == [1, 2]
+    db.commit.assert_awaited_once()
 
 @pytest.mark.asyncio
 async def test_cleanup_old_checks(test_db, test_service):

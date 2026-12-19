@@ -16,6 +16,16 @@ class Settings(BaseSettings):
     API_PREFIX: str = "/api"
     CHECK_INTERVAL: int = 60
     TIMEOUT: int = 10
+    # Keep the recorded service URL stable when its root redirects to an app.
+    CHECK_PATHS: Dict[str, str] = {"https://momentum.kadenbilyeu.com": "/app/"}
+
+    @field_validator("CHECK_PATHS")
+    @classmethod
+    def validate_check_paths(cls, paths):
+        for path in paths.values():
+            if not path.startswith("/") or path.startswith("//") or any(c in path for c in "?#\\"):
+                raise ValueError("A check path must be an absolute path on the same host")
+        return paths
 
     CORS_ORIGINS: List[str] = [
         "https://kadenbilyeu.com",

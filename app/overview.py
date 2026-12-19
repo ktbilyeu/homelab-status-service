@@ -254,6 +254,7 @@ async def overview(request: Request, hours: int = Query(default=24, ge=24, le=72
     if not hasattr(state, "overview_cache"):
         state.overview_cache = {}
         state.overview_locks = {}
+        state.long_history_lock = asyncio.Lock()
         state.overview_domains = None
         state.overview_domains_lock = asyncio.Lock()
     if domain is not None:
@@ -273,7 +274,13 @@ async def overview(request: Request, hours: int = Query(default=24, ge=24, le=72
         cached = cache.get(key)
         if cached and monotonic() - cached[0] < CACHE_TTL_SECONDS:
             return cached[1]
-        result = await collect(db, domain, hours, history)
+        # Different 7-day and 30-day views can materialize the same large
+        # dataset. Run one per process while leaving hits and 24-hour views free.
+        if hours > 24:
+            async with state.long_history_lock:
+                result = await collect(db, domain, hours, history)
+        else:
+            result = await collect(db, domain, hours, history)
         now = monotonic()
         cache[key] = (now, result)
         for stale_key, (created_at, _) in list(cache.items()):

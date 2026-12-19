@@ -256,6 +256,38 @@ async def test_overview_coalesces_concurrent_misses_for_one_key(test_db, monkeyp
         assert calls == [(None, 24, "all")]
 
 
+@pytest.mark.asyncio
+async def test_long_views_share_capacity_without_blocking_hits_or_short_views(monkeypatch):
+    request = SimpleNamespace(app=FastAPI())
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def collect_view(db, domain, hours, history):
+        calls.append((hours, history))
+        if (hours, history) == (720, "window"):
+            started.set()
+            await release.wait()
+        return {"hours": hours}
+
+    async def view(hours, history="all"):
+        return await overview_module.overview(request, hours, history, None, None)
+
+    monkeypatch.setattr(overview_module, "collect", collect_view)
+    cached = await view(720)
+    first = asyncio.create_task(view(720, "window"))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    other = asyncio.create_task(view(168))
+    try:
+        assert await asyncio.wait_for(view(720), timeout=1) is cached
+        assert await asyncio.wait_for(view(24), timeout=1) == {"hours": 24}
+        assert calls == [(720, "all"), (720, "window"), (24, "all")]
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(first, other), timeout=1)
+    assert calls[-1] == (168, "all")
+
+
 def test_public_assets_have_no_internal_identity():
     from pathlib import Path
     frontend = Path(__file__).resolve().parents[2] / "frontend"

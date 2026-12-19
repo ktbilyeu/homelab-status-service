@@ -52,7 +52,9 @@ No internal device names, network details, or raw diagnostic errors are exposed
 by the homepage or overview response. Only public service labels and hostnames
 should be configured for public display.
 
-The overview response has a bounded, 20-second application cache. The browser
+The overview response has a bounded, 20-second application cache. Each worker
+builds one uncached 7-day or 30-day view at a time. Cached responses and 24-hour
+views remain available while longer views are being built. The browser
 refreshes each minute and marks stale checks offline after the freshness deadline.
 A browser/API connection failure still displays an unavailable current status
 because it cannot establish whether the server or the client's connection failed.
@@ -80,10 +82,17 @@ SERVICES = [
 Environment variables:
 - `DATABASE_URL` - Database connection (default: `sqlite+aiosqlite:///./status.db`)
 - `CHECK_INTERVAL` - Health check interval in seconds (default: 60)
-- `TIMEOUT` - HTTP timeout in seconds (default: 10)
+- `TIMEOUT` - Overall deadline in seconds for each concurrent HTTP check (default 10).
+- `CHECK_PATHS` - JSON object mapping existing service URLs to a path on the
+  same host. For example, `{"https://example.com":"/app/"}` checks the app
+  directly while preserving the service ID and history. The default checks
+  Momentum at `/app/`. Set `{}` to use all stored URLs unchanged.
 - `SERVICES` - Complete JSON array of service definitions, replacing the defaults
 - `CORS_ORIGINS` - JSON array of allowed browser origins
 - `CORS_ALLOW_ORIGIN_REGEX` - Regular expression for additional allowed origins
+
+HTTP checks read the response status and close the stream without downloading
+the body. A 3xx response counts as up. Redirects are never followed.
 
 Service URLs identify existing database records during startup. When moving
 configuration out of source, preserve each URL, check type, expected status and

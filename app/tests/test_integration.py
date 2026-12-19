@@ -6,6 +6,14 @@ from sqlalchemy import select
 from database import Service, HealthCheck, Incident
 from monitor import run_health_checks
 
+
+def streaming_response(status_code):
+    response = MagicMock()
+    response.status_code = status_code
+    response.next_request = None
+    response.aclose = AsyncMock()
+    return response
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retire", [False, True, "false"])
 async def test_private_monitor_config_preserves_history(
@@ -47,11 +55,9 @@ async def test_private_monitor_config_preserves_history(
 
 @pytest.mark.asyncio
 async def test_full_monitoring_cycle_service_up(test_db, test_service):
-    mock_response = MagicMock()
-    mock_response.status_code = 200
+    mock_response = streaming_response(200)
 
-    with patch('httpx.AsyncClient') as mock_client:
-        mock_client.return_value.__aenter__.return_value.get = AsyncMock(return_value=mock_response)
+    with patch("httpx.AsyncClient.send", return_value=mock_response):
         with patch('monitor.AsyncSessionLocal') as mock_session:
             mock_session.return_value.__aenter__.return_value = test_db
 
@@ -74,10 +80,7 @@ async def test_full_monitoring_cycle_service_up(test_db, test_service):
 
 @pytest.mark.asyncio
 async def test_full_monitoring_cycle_service_down(test_db, test_service):
-    with patch('httpx.AsyncClient') as mock_client:
-        mock_client.return_value.__aenter__.return_value.get = AsyncMock(
-            side_effect=Exception("Connection failed")
-        )
+    with patch("httpx.AsyncClient.send", side_effect=Exception("Connection failed")):
         with patch('monitor.AsyncSessionLocal') as mock_session:
             mock_session.return_value.__aenter__.return_value = test_db
 
@@ -103,10 +106,7 @@ async def test_service_recovery_flow(test_db, test_service):
     with patch('monitor.AsyncSessionLocal') as mock_session:
         mock_session.return_value.__aenter__.return_value = test_db
 
-        with patch('httpx.AsyncClient') as mock_client:
-            mock_client.return_value.__aenter__.return_value.get = AsyncMock(
-                side_effect=Exception("Connection failed")
-            )
+        with patch("httpx.AsyncClient.send", side_effect=Exception("Connection failed")):
             await run_health_checks()
 
         result = await test_db.execute(
@@ -116,11 +116,9 @@ async def test_service_recovery_flow(test_db, test_service):
         assert len(incidents) > 0
         assert incidents[-1].status == "ongoing"
 
-        mock_response = MagicMock()
-        mock_response.status_code = 200
+        mock_response = streaming_response(200)
 
-        with patch('httpx.AsyncClient') as mock_client:
-            mock_client.return_value.__aenter__.return_value.get = AsyncMock(return_value=mock_response)
+        with patch("httpx.AsyncClient.send", return_value=mock_response):
             await run_health_checks()
 
         await test_db.refresh(incidents[-1])
@@ -143,11 +141,9 @@ async def test_multiple_services_monitoring(test_db):
         services.append(service)
     await test_db.commit()
 
-    mock_response = MagicMock()
-    mock_response.status_code = 200
+    mock_response = streaming_response(200)
 
-    with patch('httpx.AsyncClient') as mock_client:
-        mock_client.return_value.__aenter__.return_value.get = AsyncMock(return_value=mock_response)
+    with patch("httpx.AsyncClient.send", return_value=mock_response):
         with patch('monitor.AsyncSessionLocal') as mock_session:
             mock_session.return_value.__aenter__.return_value = test_db
 
@@ -184,11 +180,9 @@ async def test_disabled_service_not_monitored(test_db):
 
 @pytest.mark.asyncio
 async def test_down_service_status(test_db, test_service):
-    mock_response = MagicMock()
-    mock_response.status_code = 500
+    mock_response = streaming_response(500)
 
-    with patch('httpx.AsyncClient') as mock_client:
-        mock_client.return_value.__aenter__.return_value.get = AsyncMock(return_value=mock_response)
+    with patch("httpx.AsyncClient.send", return_value=mock_response):
         with patch('monitor.AsyncSessionLocal') as mock_session:
             mock_session.return_value.__aenter__.return_value = test_db
 
