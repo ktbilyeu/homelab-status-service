@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -5,6 +6,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+import overview as overview_module
 from database import HealthCheck, Incident, Service, get_db
 from overview import build_payload, collect, counted_segments, group_events, segments, timeline
 from routes import router
@@ -188,6 +190,102 @@ async def test_overview_query_validation_and_timezone(test_db):
             assert response.json()["window_start"].endswith("Z")
         for hours in (0, 25, 721, "invalid"):
             assert (await client.get(f"/api/overview?hours={hours}")).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_overview_rejects_unknown_domains_before_cache_admission(test_db):
+    service = Service(name="Public site", url="https://public.example",
+                      domains="Example.COM.", enabled=True,
+                      check_type="http", expected_status="200")
+    test_db.add(service)
+    await test_db.commit()
+    app = FastAPI(); app.include_router(router, prefix="/api")
+
+    async def override():
+        yield test_db
+
+    app.dependency_overrides[get_db] = override
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for domain in ("attacker-one.example", "attacker-two.example"):
+            response = await client.get(f"/api/overview?domain={domain}")
+            assert response.status_code == 422
+        assert app.state.overview_cache == {}
+        assert app.state.overview_locks == {}
+
+        response = await client.get("/api/overview?domain=EXAMPLE.COM.")
+        assert response.status_code == 200
+        assert [item["name"] for item in response.json()["services"]] == ["Public site"]
+        assert set(app.state.overview_cache) == {("example.com", 24, "all")}
+        assert set(app.state.overview_locks) == {("example.com", 24, "all")}
+        cached = app.state.overview_cache[("example.com", 24, "all")]
+
+        response = await client.get("/api/overview?domain=attacker-three.example")
+        assert response.status_code == 422
+        assert app.state.overview_cache == {("example.com", 24, "all"): cached}
+        assert set(app.state.overview_locks) == {("example.com", 24, "all")}
+
+
+@pytest.mark.asyncio
+async def test_overview_coalesces_concurrent_misses_for_one_key(test_db, monkeypatch):
+    app = FastAPI(); app.include_router(router, prefix="/api")
+
+    async def override():
+        yield test_db
+
+    app.dependency_overrides[get_db] = override
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def fake_collect(db, domain, hours, history):
+        calls.append((domain, hours, history))
+        started.set()
+        await release.wait()
+        return {"services": [], "events": []}
+
+    monkeypatch.setattr(overview_module, "collect", fake_collect)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        first = asyncio.create_task(client.get("/api/overview"))
+        await started.wait()
+        second = asyncio.create_task(client.get("/api/overview"))
+        await asyncio.sleep(0)
+        assert calls == [(None, 24, "all")]
+        release.set()
+        responses = await asyncio.gather(first, second)
+        assert [response.status_code for response in responses] == [200, 200]
+        assert calls == [(None, 24, "all")]
+
+
+@pytest.mark.asyncio
+async def test_long_views_share_capacity_without_blocking_hits_or_short_views(monkeypatch):
+    request = SimpleNamespace(app=FastAPI())
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def collect_view(db, domain, hours, history):
+        calls.append((hours, history))
+        if (hours, history) == (720, "window"):
+            started.set()
+            await release.wait()
+        return {"hours": hours}
+
+    async def view(hours, history="all"):
+        return await overview_module.overview(request, hours, history, None, None)
+
+    monkeypatch.setattr(overview_module, "collect", collect_view)
+    cached = await view(720)
+    first = asyncio.create_task(view(720, "window"))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    other = asyncio.create_task(view(168))
+    try:
+        assert await asyncio.wait_for(view(720), timeout=1) is cached
+        assert await asyncio.wait_for(view(24), timeout=1) == {"hours": 24}
+        assert calls == [(720, "all"), (720, "window"), (24, "all")]
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(first, other), timeout=1)
+    assert calls[-1] == (168, "all")
 
 
 def test_public_assets_have_no_internal_identity():

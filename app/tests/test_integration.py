@@ -57,8 +57,7 @@ async def test_private_monitor_config_preserves_history(
 async def test_full_monitoring_cycle_service_up(test_db, test_service):
     mock_response = streaming_response(200)
 
-    with patch('httpx.AsyncClient') as mock_client:
-        mock_client.return_value.__aenter__.return_value.send = AsyncMock(return_value=mock_response)
+    with patch("httpx.AsyncClient.send", return_value=mock_response):
         with patch('monitor.AsyncSessionLocal') as mock_session:
             mock_session.return_value.__aenter__.return_value = test_db
 
@@ -81,10 +80,7 @@ async def test_full_monitoring_cycle_service_up(test_db, test_service):
 
 @pytest.mark.asyncio
 async def test_full_monitoring_cycle_service_down(test_db, test_service):
-    with patch('httpx.AsyncClient') as mock_client:
-        mock_client.return_value.__aenter__.return_value.send = AsyncMock(
-            side_effect=Exception("Connection failed")
-        )
+    with patch("httpx.AsyncClient.send", side_effect=Exception("Connection failed")):
         with patch('monitor.AsyncSessionLocal') as mock_session:
             mock_session.return_value.__aenter__.return_value = test_db
 
@@ -110,10 +106,7 @@ async def test_service_recovery_flow(test_db, test_service):
     with patch('monitor.AsyncSessionLocal') as mock_session:
         mock_session.return_value.__aenter__.return_value = test_db
 
-        with patch('httpx.AsyncClient') as mock_client:
-            mock_client.return_value.__aenter__.return_value.send = AsyncMock(
-                side_effect=Exception("Connection failed")
-            )
+        with patch("httpx.AsyncClient.send", side_effect=Exception("Connection failed")):
             await run_health_checks()
 
         result = await test_db.execute(
@@ -125,8 +118,7 @@ async def test_service_recovery_flow(test_db, test_service):
 
         mock_response = streaming_response(200)
 
-        with patch('httpx.AsyncClient') as mock_client:
-            mock_client.return_value.__aenter__.return_value.send = AsyncMock(return_value=mock_response)
+        with patch("httpx.AsyncClient.send", return_value=mock_response):
             await run_health_checks()
 
         await test_db.refresh(incidents[-1])
@@ -151,8 +143,7 @@ async def test_multiple_services_monitoring(test_db):
 
     mock_response = streaming_response(200)
 
-    with patch('httpx.AsyncClient') as mock_client:
-        mock_client.return_value.__aenter__.return_value.send = AsyncMock(return_value=mock_response)
+    with patch("httpx.AsyncClient.send", return_value=mock_response):
         with patch('monitor.AsyncSessionLocal') as mock_session:
             mock_session.return_value.__aenter__.return_value = test_db
 
@@ -191,8 +182,7 @@ async def test_disabled_service_not_monitored(test_db):
 async def test_down_service_status(test_db, test_service):
     mock_response = streaming_response(500)
 
-    with patch('httpx.AsyncClient') as mock_client:
-        mock_client.return_value.__aenter__.return_value.send = AsyncMock(return_value=mock_response)
+    with patch("httpx.AsyncClient.send", return_value=mock_response):
         with patch('monitor.AsyncSessionLocal') as mock_session:
             mock_session.return_value.__aenter__.return_value = test_db
 

@@ -16,6 +16,7 @@ from database import HealthCheck, Incident, Service, get_db
 router = APIRouter()
 STALE_SECONDS = max(180, settings.CHECK_INTERVAL * 3)
 MIN_OUTAGE_SECONDS = 60
+CACHE_TTL_SECONDS = 20
 
 
 def utc(value):
@@ -25,6 +26,20 @@ def utc(value):
 
 def iso(value):
     return utc(value).isoformat().replace("+00:00", "Z") if value else None
+
+
+def canonical_domain(value):
+    """Use one cache and filtering representation for equivalent DNS names."""
+    return value.lower().removesuffix(".")
+
+
+def service_domains(value):
+    return {canonical_domain(item.strip()) for item in (value or "").split(",") if item.strip()}
+
+
+async def public_domains(db):
+    values = (await db.execute(select(Service.domains))).scalars()
+    return frozenset(domain for value in values for domain in service_domains(value) if domain)
 
 
 def segments(checks, start, end, stale_seconds=STALE_SECONDS):
@@ -210,7 +225,7 @@ async def collect(db, domain, hours, history="all"):
     services = list((await db.execute(select(Service).where(Service.enabled.is_(True))
                                      .order_by(Service.id))).scalars())
     if domain:
-        services = [s for s in services if domain in [d.strip() for d in (s.domains or "").split(",")]]
+        services = [service for service in services if domain in service_domains(service.domains)]
     ids = [s.id for s in services]
     if not ids:
         return build_payload([], [], {}, [], start, now, history)
@@ -235,18 +250,40 @@ async def overview(request: Request, hours: int = Query(default=24, ge=24, le=72
                    domain: str | None = Query(default=None, max_length=253), db: AsyncSession = Depends(get_db)):
     if hours not in (24, 168, 720):
         raise HTTPException(status_code=422, detail="Choose a 24-hour, 7-day, or 30-day window.")
-    # Bounded, per-app cache avoids repeatedly scanning 30 days for simultaneous visitors.
-    if not hasattr(request.app.state, "overview_cache"):
-        request.app.state.overview_cache = {}
-        request.app.state.overview_lock = asyncio.Lock()
+    state = request.app.state
+    if not hasattr(state, "overview_cache"):
+        state.overview_cache = {}
+        state.overview_locks = {}
+        state.long_history_lock = asyncio.Lock()
+        state.overview_domains = None
+        state.overview_domains_lock = asyncio.Lock()
+    if domain is not None:
+        domain = canonical_domain(domain)
+        async with state.overview_domains_lock:
+            if state.overview_domains is None:
+                state.overview_domains = await public_domains(db)
+        if not domain or domain not in state.overview_domains:
+            raise HTTPException(status_code=422, detail="Unknown domain.")
+
+    # Validation bounds both maps to six query variants per configured domain,
+    # plus the six unfiltered variants, so no caller-chosen FIFO eviction is needed.
     key = (domain, hours, history)
-    async with request.app.state.overview_lock:
-        cache = request.app.state.overview_cache
+    lock = state.overview_locks.setdefault(key, asyncio.Lock())
+    async with lock:
+        cache = state.overview_cache
         cached = cache.get(key)
-        if cached and monotonic() - cached[0] < 20:
+        if cached and monotonic() - cached[0] < CACHE_TTL_SECONDS:
             return cached[1]
-        result = await collect(db, domain, hours, history)
-        if len(cache) >= 16:
-            cache.pop(next(iter(cache)))
-        cache[key] = (monotonic(), result)
+        # Different 7-day and 30-day views can materialize the same large
+        # dataset. Run one per process while leaving hits and 24-hour views free.
+        if hours > 24:
+            async with state.long_history_lock:
+                result = await collect(db, domain, hours, history)
+        else:
+            result = await collect(db, domain, hours, history)
+        now = monotonic()
+        cache[key] = (now, result)
+        for stale_key, (created_at, _) in list(cache.items()):
+            if stale_key != key and now - created_at >= CACHE_TTL_SECONDS:
+                cache.pop(stale_key, None)
         return result

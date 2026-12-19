@@ -10,41 +10,22 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-MAX_REDIRECTS = 20
 
 async def check_http_service(url: str, timeout: int = 10) -> tuple[str, float, int, str]:
     try:
-        start_time = time.time()
+        start_time = time.monotonic()
         async with asyncio.timeout(timeout):
             async with httpx.AsyncClient(follow_redirects=False, timeout=timeout) as client:
                 request = client.build_request("GET", url)
-                redirects_followed = 0
-
-                while True:
-                    response = await client.send(
-                        request,
-                        stream=True,
-                        follow_redirects=False,
-                    )
-                    try:
-                        if response.next_request is not None:
-                            if redirects_followed >= MAX_REDIRECTS:
-                                raise httpx.TooManyRedirects(
-                                    "Exceeded maximum allowed redirects.",
-                                    request=response.request,
-                                )
-                            redirects_followed += 1
-                            request = response.next_request
-                            continue
-
-                        response_time = (time.time() - start_time) * 1000
-
-                        if response.status_code < 400:
-                            return "up", response_time, response.status_code, None
-
-                        return "down", response_time, response.status_code, f"HTTP {response.status_code}"
-                    finally:
-                        await response.aclose()
+                # Only measure the configured endpoint. Never request the redirect target.
+                response = await client.send(request, stream=True, follow_redirects=False)
+                try:
+                    response_time = (time.monotonic() - start_time) * 1000
+                    if response.status_code < 400:
+                        return "up", response_time, response.status_code, None
+                    return "down", response_time, response.status_code, f"HTTP {response.status_code}"
+                finally:
+                    await response.aclose()
     except (httpx.TimeoutException, TimeoutError):
         return "down", None, None, "Connection timeout"
     except httpx.ConnectError as e:
@@ -53,16 +34,11 @@ async def check_http_service(url: str, timeout: int = 10) -> tuple[str, float, i
         return "down", None, None, f"Error: {str(e)}"
 
 async def perform_health_check(service: Service) -> HealthCheck:
-    if service.check_type == "http":
-        status, response_time, status_code, error = await check_http_service(
-            service.url,
-            settings.TIMEOUT
-        )
-    else:
-        status, response_time, status_code, error = await check_http_service(
-            service.url,
-            settings.TIMEOUT
-        )
+    url = service.url
+    path = settings.CHECK_PATHS.get(url)
+    if path is not None:
+        url = str(httpx.URL(url).copy_with(path=path))
+    status, response_time, status_code, error = await check_http_service(url, settings.TIMEOUT)
 
     check = HealthCheck(
         service_id=service.id,
